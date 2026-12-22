@@ -380,7 +380,7 @@ const ENGINES = [
   {slow:false, make:() => cdnWorker('stockfish-19-lite-single.js', 'stockfish-19-lite-single.wasm')},
   {slow:true,  make:() => cdnWorker('stockfish-19-asm.js')}
 ];
-const CDN = 'https://cdn.jsdelivr.net/npm/stockfish@19.0.1/bin/';
+const CDN = 'https://unpkg.com/stockfish@19.0.1/bin/';
 // a worker cannot be started straight from another site, so a tiny local one imports the engine; the hash tells it where its .wasm lives
 function cdnWorker(js, wasm){ const u = URL.createObjectURL(new Blob([`importScripts(${JSON.stringify(CDN+js)});`],{type:'text/javascript'})); return new Worker(wasm ? u+'#'+encodeURIComponent(CDN+wasm) : u); }
 function status(t, err){ $('status').textContent = t; $('status').classList.toggle('err', !!err); }
