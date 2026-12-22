@@ -1,0 +1,471 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Postmortem</title>
+<meta name="description" content="Type a Lichess or Chess.com username. Postmortem fetches your recent games, runs Stockfish on every move in your browser, and rates each game.">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500;700&family=Schibsted+Grotesk:wght@400;500;700&display=swap" rel="stylesheet">
+<style>
+/* The analysis room after a game: blue-black table, one amber lamp. Scores are set in mono like a scoresheet.
+   Layout: a single column. The form is the top of the page; results stack under it, newest game first. */
+:root{
+  --bg:#10151b; --surface:#19212b; --raised:#212b37; --ink:#ebeff4; --muted:#93a1b1; --line:#2c3847;
+  --lamp:#ffb224; --lamp-ink:#231600;
+  --good:#58c98b; --inacc:#f2d24b; --mist:#ff9f45; --blun:#ff6b5e;
+  --display:'JetBrains Mono',ui-monospace,Menlo,monospace; --body:'Schibsted Grotesk',system-ui,-apple-system,'Segoe UI',sans-serif;
+  color-scheme:dark;
+}
+*{box-sizing:border-box}
+html,body{margin:0;background:var(--bg);color:var(--ink);font-family:var(--body);font-size:16px;line-height:1.5}
+main{max-width:920px;margin:0 auto;padding:36px 20px 72px;display:flex;flex-direction:column;gap:26px}
+h1,h2,h3,p{margin:0} h1,h2,h3{text-wrap:balance}
+a{color:var(--lamp)} button,input,select{font:inherit;color:inherit}
+:focus-visible{outline:3px solid var(--lamp);outline-offset:2px}
+.num{font-family:var(--display);font-variant-numeric:tabular-nums}
+[hidden]{display:none!important}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+
+header{display:flex;flex-direction:column;gap:8px}
+.kicker{font-family:var(--display);font-size:14px;letter-spacing:.1em;text-transform:uppercase;color:var(--lamp)}
+h1{font-size:clamp(32px,6vw,52px);line-height:1.05;font-weight:700;max-width:16ch}
+.lede{color:var(--muted);font-size:18px;max-width:58ch}
+
+form{display:flex;flex-direction:column;gap:14px;padding:18px;background:var(--surface);border:1px solid var(--line);border-radius:12px}
+.rowA{display:flex;flex-wrap:wrap;gap:10px}
+.sites{display:flex;border:1px solid var(--line);border-radius:8px;overflow:hidden}
+.sites label{padding:10px 14px;cursor:pointer;color:var(--muted);font-weight:500}
+.sites input{position:absolute;opacity:0}
+.sites label:has(input:checked){background:var(--raised);color:var(--ink)}
+.sites label:has(input:focus-visible){outline:3px solid var(--lamp);outline-offset:-3px}
+#user{flex:1 1 200px;min-width:0;padding:10px 14px;background:var(--bg);border:1px solid var(--line);border-radius:8px;font-size:17px}
+#go{padding:10px 22px;background:var(--lamp);color:var(--lamp-ink);border:0;border-radius:8px;font-weight:700;cursor:pointer}
+#go:hover{filter:brightness(1.08)}
+.rowB{display:flex;flex-wrap:wrap;gap:10px 18px}
+.field{display:flex;flex-direction:column;gap:3px;font-size:13px;color:var(--muted)}
+.field select{padding:7px 10px;background:var(--bg);border:1px solid var(--line);border-radius:8px;color:var(--ink);font-size:15px}
+#status{min-height:1.5em;color:var(--muted)}
+#status.err{color:var(--blun)}
+#useFile{align-self:flex-end;padding:7px 12px;background:transparent;border:1px solid var(--line);border-radius:8px;cursor:pointer;font-size:15px}
+#useFile:hover{border-color:var(--lamp)}
+#manual{padding:18px;background:var(--surface);border:1px solid var(--lamp);border-radius:12px;display:flex;flex-direction:column;gap:10px}
+#manual h2{font-size:18px} #manual p{color:var(--muted)}
+#manual ol{margin:0;padding-left:22px;display:flex;flex-direction:column;gap:10px}
+.fileBtn{display:inline-block;padding:7px 14px;background:var(--raised);border:1px solid var(--line);border-radius:8px;cursor:pointer;font-weight:500}
+.fileBtn:focus-within{outline:3px solid var(--lamp);outline-offset:2px}
+#pgnfile{position:absolute;opacity:0;width:1px;height:1px}
+body.drag main{outline:3px dashed var(--lamp);outline-offset:6px}
+
+#intro{display:grid;grid-template-columns:repeat(3,1fr);gap:14px}
+#intro div{padding:16px;border:1px dashed var(--line);border-radius:12px}
+#intro b{display:block;margin-bottom:4px} #intro p{color:var(--muted);font-size:15px}
+
+#summary{display:flex;flex-direction:column;gap:14px}
+#summary h2,#gamesHead{font-size:20px;font-weight:700}
+.tiles{display:grid;grid-template-columns:repeat(4,1fr);gap:12px}
+.tile{padding:16px;background:var(--surface);border:1px solid var(--line);border-radius:12px}
+.tile .big{font-family:var(--display);font-weight:700;font-size:clamp(26px,4vw,36px);line-height:1.1;white-space:nowrap}
+.tile .big small{font-size:.5em;font-weight:500;color:var(--muted)}
+.tile span{display:block;font-size:13px;color:var(--muted);margin-top:4px}
+.two{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+.panel{padding:16px;background:var(--surface);border:1px solid var(--line);border-radius:12px;display:flex;flex-direction:column;gap:10px}
+.panel h3{font-size:16px;font-weight:700}
+.bar{display:grid;grid-template-columns:96px 1fr 52px;gap:10px;align-items:center;font-size:14px}
+.bar i{display:block;height:10px;border-radius:0 5px 5px 0;background:var(--lamp)}
+.bar .track{background:var(--bg);border-radius:0 5px 5px 0}
+.bar b{font-family:var(--display);text-align:right;font-weight:500}
+.worst{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:8px;font-size:14px}
+.worst li{display:flex;gap:10px;align-items:baseline}
+.worst .mv{font-family:var(--display);white-space:nowrap}
+.worst span{color:var(--muted)}
+
+#games{display:flex;flex-direction:column;gap:12px}
+.game{display:grid;grid-template-columns:minmax(0,1.2fr) minmax(0,1fr) auto;gap:8px 18px;align-items:center;padding:16px;background:var(--surface);border:1px solid var(--line);border-radius:12px}
+.who{display:flex;flex-direction:column;gap:2px;min-width:0}
+.who .top{display:flex;flex-wrap:wrap;gap:6px 10px;align-items:baseline}
+.res{font-family:var(--display);font-weight:700;font-size:13px;padding:1px 8px;border-radius:5px;border:1px solid currentColor}
+.res.w{color:var(--good)} .res.l{color:var(--blun)} .res.d{color:var(--muted)}
+.who .vs{font-weight:700;overflow-wrap:anywhere}
+.who .meta{font-size:13px;color:var(--muted);overflow-wrap:anywhere}
+.spark{height:56px;width:100%;display:block;background:var(--bg);border-radius:6px}
+.spark .mid{stroke:var(--line);stroke-width:1}
+.spark .ln{fill:none;stroke:var(--ink);stroke-width:1.5}
+.spark .ar{fill:var(--ink);opacity:.14}
+.spark .tk{stroke:var(--blun);stroke-width:2}
+.score{text-align:right;min-width:112px}
+.score .acc{font-family:var(--display);font-weight:700;font-size:30px;line-height:1}
+.score .acc small{font-size:.5em;color:var(--muted);font-weight:500}
+.score .est{font-size:13px;color:var(--muted)}
+.foot{grid-column:1/-1;display:flex;flex-wrap:wrap;gap:6px 16px;align-items:baseline;font-size:14px;color:var(--muted);border-top:1px solid var(--line);padding-top:10px}
+.tag{font-family:var(--display);white-space:nowrap}
+.tag.b{color:var(--blun)} .tag.m{color:var(--mist)} .tag.i{color:var(--inacc)}
+.foot .worstmv{color:var(--ink)}
+.foot a{margin-left:auto;white-space:nowrap}
+.prog{grid-column:2/-1;display:flex;align-items:center;gap:10px;font-size:13px;color:var(--muted)}
+.prog .track{flex:1;height:6px;background:var(--bg);border-radius:3px;overflow:hidden}
+.prog i{display:block;height:100%;width:0;background:var(--lamp);transition:width .15s}
+
+footer{display:grid;grid-template-columns:1fr 1fr;gap:24px;color:var(--muted);font-size:14px;border-top:1px solid var(--line);padding-top:22px}
+footer h2{font-size:15px;color:var(--ink);margin-bottom:6px}
+footer ul{margin:0;padding-left:18px;display:flex;flex-direction:column;gap:5px}
+@media (max-width:720px){
+  #intro,.two,footer{grid-template-columns:1fr} .tiles{grid-template-columns:1fr 1fr}
+  .game{grid-template-columns:1fr auto} .game .spark{grid-column:1/-1;grid-row:2} .prog{grid-column:1/-1}
+}
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <div class="kicker">Postmortem</div>
+    <h1>Rate my chess games</h1>
+    <p class="lede">Type your username. This page pulls your latest games, checks every move with Stockfish right here in your browser, and scores how well you played each one.</p>
+  </header>
+
+  <form id="f" autocomplete="off">
+    <div class="rowA">
+      <div class="sites" role="radiogroup" aria-label="Chess site">
+        <label><input type="radio" name="site" id="site-lichess" value="lichess" checked>Lichess</label>
+        <label><input type="radio" name="site" id="site-chesscom" value="chesscom">Chess.com</label>
+      </div>
+      <input id="user" type="text" placeholder="Username" aria-label="Username" spellcheck="false" autocapitalize="off" required>
+      <button id="go" type="submit">Analyze my games</button>
+    </div>
+    <div class="rowB">
+      <label class="field">Games<select id="count"><option value="5">Last 5</option><option value="10" selected>Last 10</option><option value="20">Last 20</option></select></label>
+      <label class="field">Speed<select id="speed"><option value="any">Any</option><option value="bullet">Bullet</option><option value="blitz">Blitz</option><option value="rapid">Rapid</option></select></label>
+      <label class="field">Engine effort<select id="depth"><option value="12">Quick (depth 12)</option><option value="16" selected>Standard (depth 16)</option><option value="20">Deep (depth 20, slow)</option></select></label>
+      <button id="useFile" type="button">Use a PGN file instead</button>
+    </div>
+    <p id="status" role="status"></p>
+  </form>
+
+  <section id="manual" hidden>
+    <h2 id="manualHead">Load your games from a file</h2>
+    <p id="manualWhy">Works with any PGN export from Lichess or Chess.com.</p>
+    <ol>
+      <li><a id="dl1" href="https://lichess.org" target="_blank" rel="noopener">Download my games</a><span id="dl2wrap" hidden> or <a id="dl2" href="https://www.chess.com" target="_blank" rel="noopener">last month's games</a></span>. A .pgn file lands in your downloads.</li>
+      <li><label class="fileBtn">Choose that file<input id="pgnfile" type="file" accept=".pgn,.txt,text/plain"></label> or drop it anywhere on this page.</li>
+    </ol>
+  </section>
+
+  <section id="intro" aria-label="What you get">
+    <div><b>An accuracy score</b><p>0 to 100 for you and your opponent in every game, from how much winning chance each move kept or threw away.</p></div>
+    <div><b>A game rating</b><p>A rough estimate of the strength you played at in that one game, next to your real rating.</p></div>
+    <div><b>Your worst moves</b><p>Every inaccuracy, mistake and blunder counted, with the move Stockfish wanted instead.</p></div>
+  </section>
+
+  <section id="summary" hidden>
+    <h2 id="sumHead"></h2>
+    <div class="tiles">
+      <div class="tile"><div class="big" id="s-acc"></div><span>average accuracy</span></div>
+      <div class="tile"><div class="big" id="s-est"></div><span id="s-estL">average game rating</span></div>
+      <div class="tile"><div class="big" id="s-blun"></div><span>blunders per game</span></div>
+      <div class="tile"><div class="big" id="s-rec"></div><span>wins, draws, losses</span></div>
+    </div>
+    <div class="two">
+      <div class="panel"><h3>Accuracy by part of the game</h3><div id="phases"></div></div>
+      <div class="panel"><h3>Costliest moves</h3><ol class="worst" id="worst"></ol></div>
+    </div>
+  </section>
+
+  <h2 id="gamesHead" hidden>Games</h2>
+  <section id="games" aria-live="polite"></section>
+
+  <footer>
+    <div>
+      <h2>How the numbers are made</h2>
+      <ul>
+        <li>Stockfish scores the position before and after each move. The score becomes a winning chance from 0 to 100.</li>
+        <li>Accuracy follows the formula Lichess publishes: a move that keeps the winning chance scores 100, and the score falls as more is lost.</li>
+        <li>Losing 5 points of winning chance is an inaccuracy (?!), 10 a mistake (?), 15 a blunder (??).</li>
+        <li>Game rating is a rule of thumb from average centipawn loss: 3100 × e<sup>−0.01 × loss</sup>. Treat it as a rough guide. Short and one-sided games throw it off.</li>
+      </ul>
+    </div>
+    <div>
+      <h2>Credits</h2>
+      <ul>
+        <li>Engine: <a href="https://github.com/nmrugg/stockfish.js">Stockfish.js</a> 19, lite single-threaded build, GPLv3.</li>
+        <li>Move rules: <a href="https://github.com/jhlywa/chess.js">chess.js</a>, BSD-2-Clause.</li>
+        <li>Games come from the public Lichess and Chess.com APIs. Nothing is sent anywhere else.</li>
+      </ul>
+    </div>
+  </footer>
+</main>
+
+<script type="module">
+// Rules library and engine ship next to this page; where they are missing (a single-file host), the pinned CDN copies load instead.
+let Chess;
+try { ({ Chess } = await import('./vendor/chess.js')); }
+catch(e){ ({ Chess } = await import('https://cdn.jsdelivr.net/npm/chess.js@1.4.0/dist/esm/chess.js')); }
+
+const $ = id => document.getElementById(id);
+const esc = s => String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const clamp = (v,a,b) => v < a ? a : v > b ? b : v;
+const mean = a => a.length ? a.reduce((s,v) => s+v,0)/a.length : NaN;
+
+// ------------------------------------------------------------------ fetching games
+class UserError extends Error {}
+class BlockedError extends Error {}
+async function get(url, opts){
+  let r; try { r = await fetch(url, opts); } catch(e){ throw new BlockedError('blocked'); }
+  if (r.status === 404) throw new UserError('No player with that username was found.');
+  if (r.status === 429) throw new UserError('The site is asking us to slow down. Wait a minute and try again.');
+  if (!r.ok) throw new UserError('The site answered with an error ('+r.status+'). Try again shortly.');
+  return r;
+}
+const fmtClock = (init,inc) => (init%60 ? (init/60).toFixed(1).replace(/\.0$/,'') : init/60)+'+'+inc;
+async function fetchLichess(user, n, speed){
+  const perf = speed === 'any' ? 'bullet,blitz,rapid,classical' : speed;
+  const r = await get(`https://lichess.org/api/games/user/${encodeURIComponent(user)}?max=${n}&perfType=${perf}&opening=true&moves=true`, {headers:{Accept:'application/x-ndjson'}});
+  const side = p => ({name:p.user ? p.user.name : p.aiLevel ? 'Stockfish level '+p.aiLevel : 'Anonymous', rating:p.rating||null});
+  return (await r.text()).split('\n').filter(Boolean).map(l => JSON.parse(l)).filter(g => g.variant === 'standard' && g.moves).map(g => ({
+    url:'https://lichess.org/'+g.id, date:g.createdAt, speed:g.speed, tc:g.clock ? fmtClock(g.clock.initial,g.clock.increment) : '',
+    opening:g.opening ? g.opening.name : '', white:side(g.players.white), black:side(g.players.black),
+    result:g.winner === 'white' ? 1 : g.winner === 'black' ? 0 : .5, sans:g.moves.split(' ')
+  }));
+}
+function pgnToSans(pgn){
+  const body = (pgn.split(/\r?\n\s*\r?\n/)[1] || '').replace(/\{[^}]*\}/g,' ').replace(/\([^()]*\)/g,' ').replace(/\$\d+/g,' ');
+  return body.split(/\s+/).map(t => t.replace(/^\d+\.+/,'').replace(/[!?]+$/,'')).filter(t => t && !/^(1-0|0-1|1\/2-1\/2|\*)$/.test(t));
+}
+async function fetchChessCom(user, n, speed){
+  const base = 'https://api.chess.com/pub/player/'+encodeURIComponent(user.toLowerCase());
+  const arch = (await (await get(base+'/games/archives')).json()).archives || [], out = [];
+  for (let i=arch.length-1; i>=0 && i>=arch.length-6 && out.length<n; i--){
+    const games = (await (await get(arch[i])).json()).games || [];
+    for (let k=games.length-1; k>=0 && out.length<n; k--){
+      const g = games[k]; if (g.rules !== 'chess' || !g.pgn || (speed !== 'any' && g.time_class !== speed)) continue;
+      const eco = /\[ECOUrl "[^"]*\/openings\/([^"]+)"\]/.exec(g.pgn), tc = /^(\d+)(?:\+(\d+))?$/.exec(g.time_control || '');
+      out.push({url:g.url, date:g.end_time*1000, speed:g.time_class, tc:tc ? fmtClock(+tc[1],+(tc[2]||0)) : (g.time_class === 'daily' ? 'daily' : ''),
+        opening:eco ? eco[1].replace(/-/g,' ').replace(/\s\d.*$/,'') : '', white:{name:g.white.username,rating:g.white.rating||null}, black:{name:g.black.username,rating:g.black.rating||null},
+        result:g.white.result === 'win' ? 1 : g.black.result === 'win' ? 0 : .5, sans:pgnToSans(g.pgn)});
+    }
+  }
+  return out;
+}
+
+function speedOf(tc){ const m = /^(\d+)(?:\+(\d+))?$/.exec(tc || ''); if (!m) return ['daily','']; const est = +m[1]+40*(+(m[2]||0)); return [est < 180 ? 'bullet' : est < 480 ? 'blitz' : est < 1500 ? 'rapid' : 'classical', fmtClock(+m[1],+(m[2]||0))]; }
+function parsePgnFile(text){
+  const out = [];
+  for (const chunk of text.split(/\r?\n(?=\[Event )/)){
+    const h = {}; let m; const re = /\[(\w+) "([^"]*)"\]/g; while ((m = re.exec(chunk))) h[m[1]] = m[2];
+    if (!h.White || !h.Black || (h.Variant && h.Variant !== 'Standard')) continue;
+    const result = h.Result === '1-0' ? 1 : h.Result === '0-1' ? 0 : h.Result === '1/2-1/2' ? .5 : -1; if (result < 0) continue;
+    const sans = pgnToSans(chunk); if (sans.length < 8) continue;
+    const d = /(\d{4})\.(\d\d)\.(\d\d)/.exec(h.UTCDate || h.Date || ''), t = /(\d\d):(\d\d):(\d\d)/.exec(h.UTCTime || h.EndTime || '') || [0,0,0,0];
+    const eco = /\/openings\/(.+)$/.exec(h.ECOUrl || ''), sp = speedOf(h.TimeControl);
+    out.push({url:h.Link || (/^https?:/.test(h.Site || '') ? h.Site : ''), date:d ? Date.UTC(+d[1],+d[2]-1,+d[3],+t[1],+t[2],+t[3]) : NaN, speed:sp[0], tc:sp[1],
+      opening:h.Opening && h.Opening !== '?' ? h.Opening : eco ? eco[1].replace(/-/g,' ').replace(/\s\d.*$/,'') : '',
+      white:{name:h.White,rating:+h.WhiteElo||null}, black:{name:h.Black,rating:+h.BlackElo||null}, result, sans});
+  }
+  return out.sort((a,b) => (b.date||0)-(a.date||0));
+}
+
+// ------------------------------------------------------------------ Stockfish workers
+class Engine {
+  constructor(make){
+    this.w = make(); this.waiter = null; this.onInfo = null;
+    this.failed = new Promise((_,rej) => { this.w.onerror = e => rej(new Error('engine')); });
+    this.w.onmessage = e => { for (const l of String(e.data).split('\n')){ if (this.onInfo) this.onInfo(l); if (this.waiter && this.waiter.test(l)){ const r = this.waiter.res; this.waiter = null; r(l); } } };
+    this.ready = Promise.race([this.init(), this.failed, new Promise((_,rej) => setTimeout(() => rej(new Error('engine timeout')), 15000))]);
+  }
+  wait(test){ return new Promise(res => { this.waiter = {test,res}; }); }
+  async init(){ this.w.postMessage('uci'); await this.wait(l => l === 'uciok'); this.w.postMessage('setoption name Hash value 16'); this.w.postMessage('isready'); await this.wait(l => l === 'readyok'); }
+  newGame(){ this.w.postMessage('ucinewgame'); }
+  // score for the side to move, in centipawns (mate scores become ±10000), and the engine's preferred move
+  async evaluate(uciMoves, depth){
+    let cp = 0;
+    this.onInfo = l => { if (l.startsWith('info') && !l.includes('bound')){ const m = / score (cp|mate) (-?\d+)/.exec(l); if (m) cp = m[1] === 'cp' ? +m[2] : (+m[2] > 0 ? 10000 : -10000); } };
+    this.w.postMessage('position startpos'+(uciMoves.length ? ' moves '+uciMoves.join(' ') : '')); this.w.postMessage('go depth '+depth);
+    const bm = await this.wait(l => l.startsWith('bestmove')); this.onInfo = null;
+    return {cp, best:bm.split(' ')[1]};
+  }
+  stop(){ this.w.terminate(); }
+}
+
+// ------------------------------------------------------------------ scoring a game
+const winPct = cp => 50+50*(2/(1+Math.exp(-0.00368208*clamp(cp,-1500,1500)))-1);
+const moveAcc = loss => clamp(103.1668100711649*Math.exp(-0.04354415386753951*loss)-3.166924740191411+1, 0, 100);
+function sd(a){ const m = mean(a); return Math.sqrt(mean(a.map(v => (v-m)*(v-m)))); }
+function sideAccuracy(win, color){            // Lichess's blend of a volatility-weighted mean and a harmonic mean
+  const n = win.length-1; if (n < 2) return NaN;
+  const ws = clamp(Math.floor(n/10),2,8), windows = [];
+  for (let i=0;i<Math.min(ws,win.length)-2;i++) windows.push(win.slice(0,ws));
+  for (let i=0;i+ws<=win.length;i++) windows.push(win.slice(i,i+ws));
+  let sw = 0, swa = 0, k = 0, sinv = 0;
+  for (let i=0;i<n;i++){
+    if ((i&1) !== color) continue;
+    const loss = Math.max(0, color ? win[i+1]-win[i] : win[i]-win[i+1]), a = moveAcc(loss), w = clamp(sd(windows[Math.min(i,windows.length-1)]),.5,12);
+    sw += w; swa += a*w; k++; sinv += 1/Math.max(a,1);
+  }
+  return k ? (swa/sw+k/sinv)/2 : NaN;
+}
+async function analyseGame(g, engine, depth, userColor, onStep, alive){
+  const chess = new Chess(), uci = [], sans = [];
+  for (const s of g.sans){ let m; try { m = chess.move(s); } catch(e){ break; } if (!m) break; uci.push(m.from+m.to+(m.promotion||'')); sans.push(m.san); }
+  const n = uci.length; if (n < 8) return null;
+  const over = chess.isCheckmate() ? 'mate' : chess.isGameOver() ? 'draw' : '';
+  engine.newGame();
+  const cpW = [], best = [];
+  for (let i=0;i<=n;i++){
+    if (!alive()) return null;
+    if (i === n && over){ cpW.push(over === 'mate' ? ((n-1)&1 ? -10000 : 10000) : 0); best.push(''); }
+    else { const r = await engine.evaluate(uci.slice(0,i), depth); cpW.push(i&1 ? -r.cp : r.cp); best.push(r.best); }
+    onStep(i+1, n+1);
+  }
+  const win = cpW.map(winPct), moves = [];
+  for (let i=0;i<n;i++){
+    const c = i&1, loss = Math.max(0, c ? win[i+1]-win[i] : win[i]-win[i+1]);
+    const a = clamp(cpW[i],-1000,1000), b = clamp(cpW[i+1],-1000,1000), cpl = Math.max(0, c ? b-a : a-b);
+    moves.push({i, c, san:sans[i], loss, cpl, acc:moveAcc(loss), kind:loss >= 15 ? 'b' : loss >= 10 ? 'm' : loss >= 5 ? 'i' : '', best:best[i] !== uci[i] ? best[i] : ''});
+  }
+  const mine = moves.filter(m => m.c === userColor), acpl = mean(mine.map(m => m.cpl));
+  let worst = mine.reduce((a,m) => !a || m.loss > a.loss ? m : a, null);
+  if (worst && worst.kind && worst.best){ try { const c2 = new Chess(); for (let i=0;i<worst.i;i++) c2.move(sans[i]); worst.bestSan = c2.move({from:worst.best.slice(0,2),to:worst.best.slice(2,4),promotion:worst.best[4]}).san; } catch(e){} }
+  return {win, moves, mine, acc:sideAccuracy(win,userColor), oppAcc:sideAccuracy(win,1-userColor), acpl,
+    est:mine.length >= 10 ? Math.round(clamp(3100*Math.exp(-0.01*acpl),300,3200)/10)*10 : null,
+    counts:{b:mine.filter(m => m.kind === 'b').length, m:mine.filter(m => m.kind === 'm').length, i:mine.filter(m => m.kind === 'i').length}, worst:worst && worst.kind ? worst : null};
+}
+const moveLabel = m => (Math.floor(m.i/2)+1)+(m.c ? '…' : '. ')+m.san+({b:'??',m:'?',i:'?!'}[m.kind]||'');
+
+// ------------------------------------------------------------------ drawing
+function spark(win, userColor, moves){
+  const n = win.length-1, x = i => (i/n*300).toFixed(1), y = w => (56-(userColor ? 100-w : w)/100*56).toFixed(1);
+  const pts = win.map((w,i) => x(i)+' '+y(w));
+  const ticks = moves.filter(m => m.c === userColor && m.kind === 'b').map(m => `<line class="tk" vector-effect="non-scaling-stroke" x1="${x(m.i+1)}" x2="${x(m.i+1)}" y1="46" y2="56"><title>${esc(moveLabel(m))}</title></line>`).join('');
+  return `<svg class="spark" viewBox="0 0 300 56" preserveAspectRatio="none" role="img" aria-label="Winning chance through the game, your side up. Red ticks mark your blunders."><path class="ar" d="M0 28L${pts.join('L')}L300 28Z"/><line class="mid" vector-effect="non-scaling-stroke" x1="0" x2="300" y1="28" y2="28"/><path class="ln" vector-effect="non-scaling-stroke" d="M${pts.join('L')}"/>${ticks}</svg>`;
+}
+function cardShell(g, userColor){
+  const me = userColor ? g.black : g.white, opp = userColor ? g.white : g.black, sc = userColor ? 1-g.result : g.result;
+  const el = document.createElement('article'); el.className = 'game';
+  const d = new Date(g.date), when = isNaN(d) ? '' : d.toLocaleDateString(undefined,{month:'short',day:'numeric',year:'numeric'});
+  el.innerHTML = `<div class="who"><div class="top"><span class="res ${sc === 1 ? 'w' : sc === 0 ? 'l' : 'd'}">${sc === 1 ? 'WIN' : sc === 0 ? 'LOSS' : 'DRAW'}</span><span class="vs">vs ${esc(opp.name)}${opp.rating ? ' ('+opp.rating+')' : ''}</span></div>
+    <div class="meta">${[userColor ? 'Black' : 'White', g.speed+(g.tc ? ' '+g.tc : ''), when, g.opening].filter(Boolean).map(esc).join(' · ')}</div></div>
+    <div class="prog"><div class="track"><i></i></div><span class="pt">Waiting</span></div>`;
+  return el;
+}
+function fillCard(el, g, a, userColor){
+  el.querySelector('.prog').remove();
+  const c = a.counts, w = a.worst;
+  el.insertAdjacentHTML('beforeend', `${spark(a.win,userColor,a.moves)}
+    <div class="score"><div class="acc num">${a.acc.toFixed(1)}<small>%</small></div><div class="est">${a.est ? 'played like '+(a.est <= 400 ? 'under 400' : a.est) : 'too short to rate'}</div></div>
+    <div class="foot"><span class="tag b">${c.b} ??</span><span class="tag m">${c.m} ?</span><span class="tag i">${c.i} ?!</span><span>opponent ${a.oppAcc.toFixed(1)}%</span>
+    ${w ? `<span>Worst: <span class="worstmv num">${esc(moveLabel(w))}</span>${w.bestSan ? ', best was <span class="worstmv num">'+esc(w.bestSan)+'</span>' : ''}</span>` : '<span>No inaccuracies found</span>'}
+    ${g.url ? `<a href="${esc(g.url)}" target="_blank" rel="noopener">Open game</a>` : ''}</div>`);
+}
+function drawSummary(done, user){
+  if (!done.length){ $('summary').hidden = true; return; }
+  $('summary').hidden = false;
+  $('sumHead').textContent = `${user}: ${done.length} game${done.length > 1 ? 's' : ''} rated`;
+  const accs = done.map(d => d.a.acc), ests = done.filter(d => d.a.est).map(d => d.a.est), real = done.map(d => d.me.rating).filter(Boolean);
+  $('s-acc').innerHTML = mean(accs).toFixed(1)+'<small>%</small>';
+  $('s-est').textContent = ests.length ? (mean(ests) <= 400 ? '<400' : Math.round(mean(ests)/10)*10) : 'n/a';
+  $('s-estL').textContent = 'average game rating'+(real.length ? ', real rating '+Math.round(mean(real)) : '');
+  $('s-blun').textContent = mean(done.map(d => d.a.counts.b)).toFixed(1);
+  const rec = [1,.5,0].map(r => done.filter(d => d.score === r).length); $('s-rec').textContent = rec.join('–');
+  const ph = [['Opening','moves 1 to 10',0,10],['Middlegame','moves 11 to 30',10,30],['Endgame','move 31 on',30,999]];
+  $('phases').innerHTML = ph.map(p => { const v = []; for (const d of done) for (const m of d.a.mine){ const mv = Math.floor(m.i/2); if (mv >= p[2] && mv < p[3]) v.push(m.acc); }
+    return v.length ? `<div class="bar" title="${p[1]}, ${v.length} moves"><span>${p[0]}</span><div class="track"><i style="width:${mean(v).toFixed(1)}%"></i></div><b>${mean(v).toFixed(1)}</b></div>` : `<div class="bar"><span>${p[0]}</span><span style="color:var(--muted)">no moves yet</span><b></b></div>`; }).join('');
+  const all = []; for (const d of done) for (const m of d.a.mine) if (m.kind === 'b') all.push({m,d});
+  all.sort((p,q) => q.m.loss-p.m.loss);
+  $('worst').innerHTML = all.slice(0,5).map(x => `<li><span class="mv tag b">${esc(moveLabel(x.m))}</span><span>threw away ${Math.round(x.m.loss)} points of winning chance vs ${esc(x.d.opp.name)}.${x.d.g.url ? ` <a href="${esc(x.d.g.url)}" target="_blank" rel="noopener">Open</a>` : ''}</span></li>`).join('') || '<li><span>No blunders in these games.</span></li>';
+}
+
+// ------------------------------------------------------------------ running it
+let run = 0, engines = [], engineAt = -1;
+const ENGINES = [
+  {slow:false, make:() => new Worker('engine/stockfish-19-lite-single.js')},
+  {slow:true,  make:() => new Worker('engine/stockfish-19-asm.js')},
+  {slow:false, make:() => cdnWorker('stockfish-19-lite-single.js', 'stockfish-19-lite-single.wasm')},
+  {slow:true,  make:() => cdnWorker('stockfish-19-asm.js')}
+];
+const CDN = 'https://cdn.jsdelivr.net/npm/stockfish@19.0.1/bin/';
+// a worker cannot be started straight from another site, so a tiny local one imports the engine; the hash tells it where its .wasm lives
+function cdnWorker(js, wasm){ const u = URL.createObjectURL(new Blob([`importScripts(${JSON.stringify(CDN+js)});`],{type:'text/javascript'})); return new Worker(wasm ? u+'#'+encodeURIComponent(CDN+wasm) : u); }
+function status(t, err){ $('status').textContent = t; $('status').classList.toggle('err', !!err); }
+const siteName = () => document.querySelector('input[name=site]:checked').value;
+function showManual(blocked){
+  const user = $('user').value.trim(), site = siteName(), u = encodeURIComponent(site === 'lichess' ? user : user.toLowerCase()), n = +$('count').value, speed = $('speed').value;
+  $('manual').hidden = false;
+  $('manualHead').textContent = blocked ? 'Two clicks instead of one' : 'Load your games from a file';
+  $('manualWhy').textContent = blocked ? `This page is not allowed to contact ${site === 'lichess' ? 'Lichess' : 'Chess.com'} directly from where it is hosted, so fetch the file yourself and hand it over. Stockfish does the rest.` : 'Works with any PGN export from Lichess or Chess.com.';
+  const now = new Date(), ym = d => d.getUTCFullYear()+'/'+String(d.getUTCMonth()+1).padStart(2,'0'), prev = new Date(Date.UTC(now.getUTCFullYear(),now.getUTCMonth()-1,1));
+  if (site === 'lichess'){ $('dl1').href = user ? `https://lichess.org/api/games/user/${u}?max=${n}&perfType=${speed === 'any' ? 'bullet,blitz,rapid,classical' : speed}&opening=true` : 'https://lichess.org'; $('dl2wrap').hidden = true; }
+  else { $('dl1').href = user ? `https://api.chess.com/pub/player/${u}/games/${ym(now)}/pgn` : 'https://www.chess.com'; $('dl2').href = `https://api.chess.com/pub/player/${u}/games/${ym(prev)}/pgn`; $('dl2wrap').hidden = !user; }
+  $('dl1').textContent = user ? `Download ${user}'s games from ${site === 'lichess' ? 'Lichess' : 'Chess.com'}` : 'Type your username above first, then use this link';
+}
+async function start(){
+  const user = $('user').value.trim(), site = siteName(), n = +$('count').value, speed = $('speed').value;
+  if (!user) return;
+  const id = ++run, alive = () => id === run;
+  engines.forEach(e => e.stop()); engines = [];
+  $('games').textContent = ''; $('summary').hidden = true; $('gamesHead').hidden = true;
+  try { localStorage.setItem('pm.user', JSON.stringify({user,site})); } catch(e){}
+  status(`Looking up ${user} on ${site === 'lichess' ? 'Lichess' : 'Chess.com'}…`);
+  let games;
+  try { games = await (site === 'lichess' ? fetchLichess : fetchChessCom)(user, n, speed); }
+  catch(e){ if (!alive()) return;
+    if (e instanceof BlockedError){ showManual(true); status('Could not reach the site from this page. Use the two steps below.'); $('manual').scrollIntoView({block:'nearest'}); }
+    else status(e instanceof UserError ? e.message : 'Something went wrong fetching the games.', true);
+    return; }
+  if (!alive()) return;
+  if (!games.length){ status('No standard games found for that player with these filters.', true); return; }
+  $('manual').hidden = true;
+  runGames(games, user, id);
+}
+async function loadFile(file){
+  if (!file) return;
+  const id = ++run; engines.forEach(e => e.stop()); engines = [];
+  $('games').textContent = ''; $('summary').hidden = true; $('gamesHead').hidden = true;
+  status('Reading '+file.name+'…');
+  let games; try { games = parsePgnFile(await file.text()); } catch(e){ games = []; }
+  if (id !== run) return;
+  const speed = $('speed').value; if (speed !== 'any') games = games.filter(g => g.speed === speed);
+  if (!games.length){ status('No standard games could be read from that file. It should be a .pgn export from Lichess or Chess.com.', true); return; }
+  let user = $('user').value.trim(); const names = {}; for (const g of games){ for (const p of [g.white.name,g.black.name]) names[p.toLowerCase()] = (names[p.toLowerCase()]||0)+1; }
+  if (!user || !names[user.toLowerCase()]){ const top = Object.keys(names).sort((a,b) => names[b]-names[a])[0]; user = (games.find(g => g.white.name.toLowerCase() === top) || {white:{}}).white.name || games.find(g => g.black.name.toLowerCase() === top).black.name; $('user').value = user; }
+  runGames(games.slice(0, +$('count').value), user, id);
+}
+async function runGames(games, user, id){
+  const alive = () => id === run, depth = +$('depth').value;
+  $('intro').hidden = true; $('gamesHead').hidden = false;
+  const lower = user.toLowerCase(), jobs = games.map(g => { const userColor = g.black.name.toLowerCase() === lower ? 1 : 0; const el = cardShell(g,userColor); $('games').appendChild(el); return {g,userColor,el}; });
+  const nEng = clamp((navigator.hardwareConcurrency||4)-1, 1, Math.min(4, jobs.length));
+  status(`Found ${games.length} game${games.length > 1 ? 's' : ''}. Starting Stockfish…`);
+  const boot = async make => { const list = []; try { for (let i=0;i<nEng;i++) list.push(new Engine(make)); await Promise.all(list.map(e => e.ready)); return list; } catch(e){ list.forEach(x => x.stop()); return null; } };
+  if (engineAt < 0){ const own = await fetch('engine/stockfish-19-lite-single.js',{method:'HEAD'}).then(r => r.ok && !/html/.test(r.headers.get('content-type')||''), () => false); if (own) engineAt = 0; else engineAt = await fetch(CDN+'stockfish-19-lite-single.js',{method:'HEAD'}).then(r => r.ok ? 2 : 3, () => 3); }
+  let list = null, slow = false;
+  for (let k=engineAt; k<ENGINES.length && !list && alive(); k++){ if (k > engineAt) status('That engine would not start here. Trying the next one…'); list = await boot(ENGINES[k].make); if (list){ engineAt = k; slow = ENGINES[k].slow; } }
+  if (!alive()){ if (list) list.forEach(e => e.stop()); return; }
+  if (!list){ status(location.protocol === 'file:' ? 'Stockfish cannot start from a file on disk. Put this folder on a web host (see README) and open it from its web address.' : 'Stockfish failed to load here. If you host this yourself, check that the engine folder was uploaded next to the page.', true); return; }
+  engines = list;
+  const done = []; let next = 0, finished = 0; const t0 = performance.now();
+  const worker = async eng => {
+    while (alive() && next < jobs.length){
+      const j = jobs[next++], bar = j.el.querySelector('.prog i'), pt = j.el.querySelector('.pt');
+      pt.textContent = 'Analysing'; let a = null;
+      try { a = await analyseGame(j.g, eng, slow ? Math.min(depth,12) : depth, j.userColor, (k,t) => { bar.style.width = (100*k/t)+'%'; pt.textContent = `Move ${Math.ceil(k/2)} of ${Math.ceil(t/2)}`; }, alive); } catch(e){ a = null; }
+      if (!alive()) return;
+      finished++;
+      if (a && isFinite(a.acc)){ fillCard(j.el, j.g, a, j.userColor); done.push({g:j.g, a, me:j.userColor ? j.g.black : j.g.white, opp:j.userColor ? j.g.white : j.g.black, score:j.userColor ? 1-j.g.result : j.g.result}); drawSummary(done, user); }
+      else { j.el.querySelector('.prog').innerHTML = '<span>Skipped: too short or could not be read.</span>'; }
+      status(finished < jobs.length ? `Rated ${finished} of ${jobs.length} games…` : `Done. ${done.length} game${done.length === 1 ? '' : 's'} rated in ${Math.round((performance.now()-t0)/1000)} seconds.`+(slow ? ' Slower fallback engine used, depth capped at 12.' : ''));
+    }
+  };
+  await Promise.all(engines.map(worker));
+  if (alive()){ engines.forEach(e => e.stop()); engines = []; }
+}
+$('useFile').addEventListener('click', () => { showManual(false); $('manual').scrollIntoView({block:'nearest'}); });
+$('pgnfile').addEventListener('change', e => { loadFile(e.target.files[0]); e.target.value = ''; });
+addEventListener('dragover', e => { e.preventDefault(); document.body.classList.add('drag'); });
+addEventListener('dragleave', e => { if (!e.relatedTarget) document.body.classList.remove('drag'); });
+addEventListener('drop', e => { e.preventDefault(); document.body.classList.remove('drag'); loadFile(e.dataTransfer.files[0]); });
+for (const el of [$('user'),$('count'),$('speed'),...document.querySelectorAll('input[name=site]')]) el.addEventListener('input', () => { if (!$('manual').hidden) showManual($('manualHead').textContent.startsWith('Two')); });
+$('f').addEventListener('submit', e => { e.preventDefault(); start(); });
+try { const s = JSON.parse(localStorage.getItem('pm.user') || 'null'); if (s && s.user){ $('user').value = s.user; if (s.site === 'chesscom') $('site-chesscom').checked = true; } } catch(e){}
+const q = new URLSearchParams(location.search);
+if (q.get('user')){ $('user').value = q.get('user'); if (q.get('site') === 'chesscom') $('site-chesscom').checked = true; start(); }
+</script>
+</body>
+</html>
